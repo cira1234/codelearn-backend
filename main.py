@@ -64,6 +64,7 @@ app.add_middleware(
         allow_origins=[
             "http://localhost:3000",
             "http://127.0.0.1:3000",
+            "https://kqsvw8m1-3000.asse.devtunnels.ms"
         ],
         allow_credentials=True,
         allow_methods=["*"],
@@ -228,7 +229,7 @@ def use_ai(data: dict):
         "1) ปัญหาคืออะไร (อธิบายด้วยภาษาคนทั่วไป 1-2 ประโยค)\n"
         "2) เกิดที่บรรทัดไหน หรือตรงส่วนไหนของโค้ด\n"
         "3) วิธีแก้ (บอกแนวทาง และยกตัวอย่างบรรทัดที่แก้แล้วได้ "
-        "แต่ไม่ต้องเขียนโปรแกรมทั้งหมดให้)\n\n"
+        "แต่ไม่ต้องเขียนโปรแกรมทั้งหมดให้ )\n\n"
         f"ข้อความ Error จากคอมไพเลอร์:\n{raw_error}"
     )
     if code:
@@ -458,7 +459,7 @@ def google_login_code(data: dict):
         return {"success": False, "error": f"OTP Error: {str(e)}"}
 
 @app.post("/auth/otp/verify")
-def otp_verify(data: dict, response: Response):
+def otp_verify(data: dict, response: Response, request: Request):
     token = data.get("pending_token", "")
     code = str(data.get("code", ""))
     conn = pymysql.connect(**DB_CONFIG)
@@ -492,9 +493,8 @@ def otp_verify(data: dict, response: Response):
         if not user:
             return {"success": False, "error": "ไม่พบผู้ใช้ กรุณาล็อกอินใหม่"}
 
-        # ตาราง users ใช้ user_id เป็นคีย์หลัก
         uid = user["user_id"]
-        user["id"] = uid  # ใส่ id เพิ่มให้หน้าเว็บที่อ่าน user.id ยังใช้ได้
+        user["id"] = uid
 
         if not JWT_SECRET:
             return {"success": False, "error": "เซิร์ฟเวอร์ยังไม่ได้ตั้ง JWT_SECRET"}
@@ -506,11 +506,17 @@ def otp_verify(data: dict, response: Response):
             JWT_SECRET,
             algorithm="HS256",
         )
+
+        # ถ้าเว็บเปิดผ่าน https (ngrok / devtunnels) ต้องใช้ SameSite=None + Secure
+        # ไม่งั้นเบราว์เซอร์ไม่ส่ง cookie ในคำขอข้ามโดเมน
+        origin = request.headers.get("origin", "")
+        remote = origin.startswith("https://")
         response.set_cookie(
             key="token",
             value=jwt_token,
             httponly=True,
-            samesite="lax",
+            samesite="none" if remote else "lax",
+            secure=remote,
             max_age=7 * 24 * 3600,
         )
         return {"success": True, "user": user}
@@ -770,33 +776,15 @@ def auth_me(user_id: int = Depends(get_current_user)):
 
 
 @app.post("/auth/logout")
-def auth_logout(response: Response):
-    response.delete_cookie("token")
+def auth_logout(response: Response, request: Request):
+    remote = request.headers.get("origin", "").startswith("https://")
+    response.delete_cookie(
+        key="token",
+        httponly=True,
+        samesite="none" if remote else "lax",
+        secure=remote,
+    )
     return {"success": True}
-
-@app.get("/sections/{section_id}")
-def get_section(section_id: int):
-    conn = get_conn()
-    try:
-        with conn.cursor(pymysql.cursors.DictCursor) as cur:
-            cur.execute(
-                """
-                SELECT s.section_id AS id,
-                       s.name,
-                       s.class_group_id AS class_id,
-                       c.course_title
-                FROM sections s
-                JOIN class_groups c ON c.id = s.class_group_id
-                WHERE s.section_id = %s
-                """,
-                (section_id,),
-            )
-            row = cur.fetchone()
-        if not row:
-            return {"success": False, "error": "ไม่พบเนื้อหานี้"}
-        return {"success": True, "section": row}
-    finally:
-        conn.close()
 
 
 @app.get("/sections/{section_id}/chapters")
@@ -858,8 +846,7 @@ def get_chapter_labs(chapter_id: int):
         conn.close()
 
 @app.get("/admin/teachers")
-def list_teachers(user_id: int = Depends(get_current_user)):
-    # TODO: ตรวจว่าผู้เรียกเป็นแอดมินจริง (ตอนนี้แค่ต้องล็อกอิน)
+def list_teachers(): # 👈 ลบ Depends ออก
     conn = get_conn()
     try:
         with conn.cursor(pymysql.cursors.DictCursor) as cur:
@@ -900,7 +887,7 @@ def create_teacher(data: dict):
         return {"success": False, "error": f"Database Error: {str(e)}"}
     finally:
         conn.close()
-@app.get("/admin/class-groups")
+@app.get("/admin/class-groups2")
 def list_class_groups():
     conn = get_conn()
     try:
@@ -920,7 +907,56 @@ def list_class_groups():
         return {"success": False, "error": f"Database Error: {str(e)}"}
     finally:
         conn.close()
+    
+    
+# =========================================================
+#  จัดการรหัสห้องเรียน (เวอร์ชันใหม่ — ใช้ชื่อ path แยก)
+# =========================================================
 
+@app.get("/admin/manage-code/class-groups")
+def manage_code_list_class_groups():
+    """ดึงรายการ class_groups ทั้งหมดสำหรับหน้าจัดการรหัสห้องเรียน"""
+    conn = get_conn()
+    try:
+        with conn.cursor() as c:
+            c.execute(
+                """
+                SELECT cg.id,
+                       cg.join_code,
+                       cg.group_name,
+                       cg.term,
+                       COALESCE(NULLIF(cg.teacher_name, ''), u.name, '') AS teacher,
+                       COALESCE(NULLIF(cg.teacher_assist, ''), ua.name, '') AS assistant,
+                       u.picture AS teacher_picture
+                FROM class_groups cg
+                LEFT JOIN users u  ON u.user_id = cg.teacher_id
+                LEFT JOIN users ua ON ua.user_id = cg.assistant_id
+                ORDER BY cg.term, cg.group_name
+                """
+            )
+            rows = c.fetchall()
+        return {"success": True, "data": rows}
+    except Exception as e:
+        return {"success": False, "error": f"Database Error: {str(e)}"}
+    finally:
+        conn.close()
+
+
+@app.delete("/admin/manage-code/class-groups/{class_id}")
+def manage_code_delete_class_group(class_id: int):
+    """ลบกลุ่มเรียนตาม id"""
+    conn = get_conn()
+    try:
+        with conn.cursor() as c:
+            c.execute("DELETE FROM class_groups WHERE id = %s", (class_id,))
+            if c.rowcount == 0:
+                return {"success": False, "error": "ไม่พบกลุ่มเรียน"}
+        conn.commit()
+        return {"success": True}
+    except Exception as e:
+        return {"success": False, "error": f"Database Error: {str(e)}"}
+    finally:
+        conn.close()
 
 
 @app.post("/admin/insert-class-groups")
@@ -1024,6 +1060,173 @@ def upload_file(
             )
         conn.commit()
         return {"success": True}
+    except Exception as e:
+        return {"success": False, "error": f"Database Error: {str(e)}"}
+    finally:
+        conn.close()
+
+
+# =========================================================
+#  Chapters — ตามเทอม / แก้ไข / ลบ
+#  ใช้เฉพาะคอลัมน์จริงใน DB: id, section_id, chapter_no, title, quiz_due, lab_due
+#  "สถานะ" = derived จาก quiz_questions (count > 0 → published, 0 → draft)
+# =========================================================
+
+@app.get("/admin/term-chapters")
+def term_chapters(id_term: int):
+    """ดึงบทเรียนในเทอม พร้อมจำนวน slide/lab/quiz (นับจริงจากตารางลูก)"""
+    conn = get_conn()
+    try:
+        with conn.cursor(pymysql.cursors.DictCursor) as c:
+            c.execute(
+                """
+                SELECT ch.id,
+                       ch.section_id,
+                       ch.chapter_no,
+                       ch.title,
+                       ch.quiz_due,
+                       ch.lab_due,
+                       s.name        AS section_name,
+                       s.sort_order,
+                       s.id_term,
+                       (SELECT COUNT(*) FROM slides          WHERE chapter_id    = ch.id) AS slides_count,
+                       (SELECT COUNT(*) FROM lab             WHERE lab_ofchapter = CAST(ch.id AS CHAR)) AS labs_count,
+                       (SELECT COUNT(*) FROM quiz_questions  WHERE chapter_id    = ch.id) AS quiz_count
+                FROM chapters ch
+                JOIN sections s ON s.section_id = ch.section_id
+                WHERE s.id_term = %s
+                ORDER BY s.sort_order, ch.chapter_no
+                """,
+                (id_term,),
+            )
+            rows = c.fetchall()
+
+        for r in rows:
+            if r.get("quiz_due") is not None:
+                r["quiz_due"] = r["quiz_due"].isoformat()
+            if r.get("lab_due") is not None:
+                r["lab_due"] = r["lab_due"].isoformat()
+            r["slides_count"] = int(r.get("slides_count") or 0)
+            r["labs_count"]   = int(r.get("labs_count")   or 0)
+            r["quiz_count"]   = int(r.get("quiz_count")   or 0)
+            # derived status
+            r["status"] = "published" if r["quiz_count"] > 0 else "draft"
+
+        return {"success": True, "data": rows}
+    except Exception as e:
+        return {"success": False, "error": f"Database Error: {str(e)}"}
+    finally:
+        conn.close()
+
+
+@app.put("/admin/chapter-update/{chapter_id}")
+def update_chapter(chapter_id: int, data: dict):
+    """แก้ไขบทเรียน — อนุญาตเฉพาะที่ยังไม่มีข้อสอบ (status='draft')"""
+    conn = get_conn()
+    try:
+        with conn.cursor() as c:
+            c.execute("SELECT id FROM chapters WHERE id = %s", (chapter_id,))
+            if not c.fetchone():
+                return {"success": False, "error": "ไม่พบบทเรียน"}
+
+            # ตรวจว่ามีข้อสอบแล้วหรือยัง
+            c.execute(
+                "SELECT COUNT(*) AS cnt FROM quiz_questions WHERE chapter_id = %s",
+                (chapter_id,),
+            )
+            q = c.fetchone()
+            if q and int(q["cnt"]) > 0:
+                return {
+                    "success": False,
+                    "error": "แก้ไขได้เฉพาะบทเรียนที่ยังไม่มีข้อสอบ (สถานะร่าง)",
+                }
+
+            # validate
+            title = data.get("title")
+            chapter_no = data.get("chapter_no")
+
+            if title is not None and not str(title).strip():
+                return {"success": False, "error": "กรุณากรอกชื่อบทเรียน"}
+
+            if chapter_no is not None:
+                try:
+                    chapter_no = int(chapter_no)
+                    if chapter_no < 1:
+                        raise ValueError
+                except (TypeError, ValueError):
+                    return {"success": False, "error": "ลำดับบทไม่ถูกต้อง"}
+
+            fields, params = [], []
+            if title is not None:
+                fields.append("title = %s"); params.append(str(title).strip())
+            if chapter_no is not None:
+                fields.append("chapter_no = %s"); params.append(chapter_no)
+            if "quiz_due" in data:
+                fields.append("quiz_due = %s"); params.append(data.get("quiz_due") or None)
+            if "lab_due" in data:
+                fields.append("lab_due = %s");  params.append(data.get("lab_due")  or None)
+
+            if not fields:
+                return {"success": False, "error": "ไม่มีข้อมูลที่จะแก้ไข"}
+
+            params.append(chapter_id)
+            c.execute(
+                f"UPDATE chapters SET {', '.join(fields)} WHERE id = %s",
+                tuple(params),
+            )
+            conn.commit()
+
+            # คืน chapter ที่อัปเดต
+            c.execute(
+                """
+                SELECT id, section_id, chapter_no, title, quiz_due, lab_due
+                FROM chapters WHERE id = %s
+                """,
+                (chapter_id,),
+            )
+            updated = c.fetchone()
+            if updated:
+                if updated.get("quiz_due") is not None:
+                    updated["quiz_due"] = updated["quiz_due"].isoformat()
+                if updated.get("lab_due") is not None:
+                    updated["lab_due"] = updated["lab_due"].isoformat()
+
+            return {"success": True, "chapter": updated}
+    except Exception as e:
+        return {"success": False, "error": f"Database Error: {str(e)}"}
+    finally:
+        conn.close()
+
+
+@app.delete("/admin/chapter-delete/{chapter_id}")
+def delete_chapter(chapter_id: int):
+    """ลบบทเรียน — อนุญาตเฉพาะที่ยังไม่มีข้อสอบ"""
+    conn = get_conn()
+    try:
+        with conn.cursor() as c:
+            c.execute("SELECT id FROM chapters WHERE id = %s", (chapter_id,))
+            if not c.fetchone():
+                return {"success": False, "error": "ไม่พบบทเรียน"}
+
+            # ห้ามลบถ้ามีข้อสอบ
+            c.execute(
+                "SELECT COUNT(*) AS cnt FROM quiz_questions WHERE chapter_id = %s",
+                (chapter_id,),
+            )
+            q = c.fetchone()
+            if q and int(q["cnt"]) > 0:
+                return {
+                    "success": False,
+                    "error": "ไม่สามารถลบได้ เนื่องจากมีข้อสอบอยู่ในบทเรียนนี้",
+                }
+
+            # ลบข้อมูลลูก (ใช้ lab_ofchapter เป็น varchar)
+            c.execute("DELETE FROM slides           WHERE chapter_id    = %s", (chapter_id,))
+            c.execute("DELETE FROM lab              WHERE lab_ofchapter = %s", (str(chapter_id),))
+            c.execute("DELETE FROM chapter_progress WHERE chapter_id    = %s", (chapter_id,))
+            c.execute("DELETE FROM chapters         WHERE id            = %s", (chapter_id,))
+            conn.commit()
+            return {"success": True}
     except Exception as e:
         return {"success": False, "error": f"Database Error: {str(e)}"}
     finally:
@@ -2552,15 +2755,14 @@ def lab_history(user_id: int):
         return {"success": False, "error": f"Database Error: {str(e)}"}
     finally:
         conn.close()
-
 @app.get("/teacher/my-classes")
 def teacher_my_classes(email: str):
     conn = get_conn()
     try:
         with conn.cursor() as cur:
-            # หา user จากอีเมล ต้องเป็นอาจารย์ (role = 1)
+            # 1. หา user จากอีเมล ต้องเป็นอาจารย์ (role = 1)
             cur.execute(
-                "SELECT user_id FROM users WHERE email = %s AND role = 1",
+                "SELECT user_id FROM users WHERE email = %s AND role = '1'",
                 (email,),
             )
             t = cur.fetchone()
@@ -2568,22 +2770,54 @@ def teacher_my_classes(email: str):
                 raise HTTPException(status_code=403, detail="ไม่พบบัญชีอาจารย์ผู้สอน")
 
             uid = t["user_id"]
+
+            # 2. ดึงข้อมูลห้องเรียน (เพิ่ม cg.join_code)
             cur.execute(
                 """
-                SELECT cg.id, cg.group_name, cg.term, cg.course_title,
-                  (SELECT COUNT(*) FROM enrollments e
-                    WHERE e.class_group_id = cg.id) AS student_count,
-                  (SELECT COUNT(DISTINCT ls.user_id)
-                     FROM lab_submissions ls
-                     JOIN enrollments e2 ON e2.user_id = ls.user_id
-                    WHERE e2.class_group_id = cg.id) AS submitted_count
+                SELECT cg.id, cg.group_name, cg.term, cg.course_title, cg.join_code,
+                       COALESCE(NULLIF(cg.teacher_assist, ''), u_assistant.name, cg.teacher_name, '') AS teacher_assist,
+                       COALESCE(NULLIF(cg.teacher_assist, ''), u_assistant.name, cg.teacher_name, '') AS teacher_name,
+                       COALESCE(NULLIF(cg.teacher_assist, ''), u_assistant.name, cg.teacher_name, '') AS teacher,
+                       COALESCE(NULLIF(cg.teacher_assist, ''), u_assistant.name, '') AS assistant_name,
+                       (SELECT COUNT(*) FROM enrollments e
+                         WHERE e.class_group_id = cg.id) AS student_count,
+                       (SELECT COUNT(DISTINCT ls.user_id)
+                          FROM lab_submissions ls
+                          JOIN enrollments e2 ON e2.user_id = ls.user_id
+                         WHERE e2.class_group_id = cg.id) AS submitted_count
                 FROM class_groups cg
+                LEFT JOIN users u_assistant ON cg.assistant_id = u_assistant.user_id
                 WHERE cg.teacher_id = %s OR cg.assistant_id = %s
                 ORDER BY cg.term, cg.group_name
                 """,
                 (uid, uid),
             )
-            return {"success": True, "data": cur.fetchall()}
+            classes = cur.fetchall()
+
+            # 3. วนลูปดึงข้อมูลใบงานและสถานะของแต่ละห้อง
+            for cls in classes:
+                class_id = cls["id"]
+                cur.execute(
+                    """
+                    SELECT 
+                        l.namelab AS lab_name,
+                        COUNT(DISTINCT CASE WHEN e.user_id IS NOT NULL AND lr.id IS NULL THEN ls.user_id END) AS pending,
+                        COUNT(DISTINCT CASE WHEN e.user_id IS NOT NULL AND lr.id IS NOT NULL THEN ls.user_id END) AS graded
+                    FROM lab l
+                    JOIN chapters ch ON CAST(l.lab_ofchapter AS UNSIGNED) = ch.id
+                    JOIN sections sec ON ch.section_id = sec.section_id
+                    LEFT JOIN lab_submissions ls ON ls.id_lab = l.id_lab
+                    LEFT JOIN enrollments e ON e.user_id = ls.user_id AND e.class_group_id = sec.class_group_id
+                    LEFT JOIN lab_reviews lr ON lr.submission_id = ls.id
+                    WHERE sec.class_group_id = %s
+                    GROUP BY l.id_lab, l.namelab
+                    ORDER BY l.id_lab ASC
+                    """,
+                    (class_id,)
+                )
+                cls["labs"] = cur.fetchall()
+
+            return {"success": True, "data": classes}
     finally:
         conn.close()
 
@@ -3197,6 +3431,116 @@ def delete_lab(lab_id: int):
             c.execute("DELETE FROM lab WHERE id_lab = %s", (lab_id,))
         conn.commit()
         return {"success": True}
+    except Exception as e:
+        conn.rollback()
+        return {"success": False, "error": f"Database Error: {str(e)}"}
+    finally:
+        conn.close()
+
+@app.delete("/admin/terms/{id_term}")
+def delete_term(id_term: int):
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            # 1. เช็กว่ามีเทอมนี้ไหม
+            cur.execute("SELECT term FROM term WHERE id_term = %s", (id_term,))
+            t = cur.fetchone()
+            if not t:
+                return {"success": False, "error": "ไม่พบข้อมูลเทอมนี้"}
+            
+            term_name = t["term"]
+
+            # 2. เช็กว่ามี "กลุ่มเรียน" ใช้งานเทอมนี้อยู่ไหม
+            cur.execute("SELECT id FROM class_groups WHERE term = %s LIMIT 1", (term_name,))
+            if cur.fetchone():
+                return {"success": False, "error": "ลบไม่ได้! มีกลุ่มเรียนที่เปิดสอนในเทอมนี้อยู่"}
+
+            # 3. เช็กว่ามี "บทเรียน" ผูกกับภาคเรียนของเทอมนี้อยู่ไหม
+            cur.execute("""
+                SELECT ch.id FROM chapters ch 
+                JOIN sections s ON s.section_id = ch.section_id 
+                WHERE s.id_term = %s LIMIT 1
+            """, (id_term,))
+            if cur.fetchone():
+                return {"success": False, "error": "ลบไม่ได้! มีบทเรียนผูกอยู่ในเทอมนี้ กรุณาลบบทเรียนก่อน"}
+
+            # 4. ลองลบ sections และ term
+            try:
+                cur.execute("DELETE FROM sections WHERE id_term = %s", (id_term,))
+                cur.execute("DELETE FROM term WHERE id_term = %s", (id_term,))
+                conn.commit()
+                return {"success": True}
+            except Exception as delete_err:
+                # 👇 ถ้าติด FK มันจะกระโดดมาที่นี่ และโชว์สาเหตุจริงๆ
+                conn.rollback()
+                return {
+                    "success": False, 
+                    "error": f"ติด Foreign Key: {str(delete_err)}\n(ลองไปดูใน phpMyAdmin ว่ามีตารางไหนอ้างอิง term_id หรือ section_id นี้อยู่)"
+                }
+
+    except Exception as e:
+        conn.rollback()
+        return {"success": False, "error": f"Database Error: {str(e)}"}
+    finally:
+        conn.close()
+
+@app.get("/admin/terms/{id_term}")
+def get_single_term(id_term: int):
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM term WHERE id_term = %s", (id_term,))
+            row = cur.fetchone()
+        if not row:
+            return {"success": False, "error": "ไม่พบข้อมูลเทอมนี้"}
+        return {"success": True, "data": row}
+    finally:
+        conn.close()
+
+class UpdateTermBody(BaseModel):
+    semester: int
+    year: int
+    day_sob: str
+    start_time: str
+    end_time: str
+
+@app.put("/admin/terms/{id_term}")
+def update_term(id_term: int, body: UpdateTermBody):
+    if body.semester not in (1, 2):
+        return {"success": False, "error": "เทอมต้องเป็น 1 หรือ 2"}
+    if not (2500 <= body.year <= 2700):
+        return {"success": False, "error": "ปีการศึกษาไม่ถูกต้อง"}
+    if body.start_time >= body.end_time:
+        return {"success": False, "error": "เวลาเริ่มต้องน้อยกว่าเวลาสิ้นสุด"}
+
+    term_name = f"เทอมที่ {body.semester} / {body.year}"
+
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            # 1. เช็กว่าชื่อเทอมนี้มีคนอื่นใช้อยู่ไหม (ถ้าตั้งซ้ำกับเทอมอื่นจะฟ้อง)
+            cur.execute("SELECT id_term FROM term WHERE term = %s AND id_term <> %s", (term_name, id_term))
+            if cur.fetchone():
+                return {"success": False, "error": f"{term_name} มีอยู่แล้ว"}
+
+            # 2. อัปเดตตาราง term
+            cur.execute(
+                """UPDATE term 
+                   SET term=%s, day_sob=%s, start_sob_time=%s, end_sob_time=%s, section=%s
+                   WHERE id_term=%s""",
+                (term_name, body.day_sob, body.start_time, body.end_time, body.semester, id_term)
+            )
+            
+            # 3. อัปเดตตาราง sections ที่ผูกกับเทอมนี้
+            cur.execute(
+                """UPDATE sections 
+                   SET name=%s, day_sob=%s, start_sob_time=%s, end_sob_time=%s
+                   WHERE id_term=%s""",
+                ("กลางภาค" if body.semester == 1 else "ปลายภาค", 
+                 body.day_sob, body.start_time, body.end_time, id_term)
+            )
+        conn.commit()
+        return {"success": True, "term": term_name}
     except Exception as e:
         conn.rollback()
         return {"success": False, "error": f"Database Error: {str(e)}"}
